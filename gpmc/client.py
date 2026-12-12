@@ -158,6 +158,59 @@ class Client:
             self.hash_cache = None
         self.last_run_stats: UploadRunStats | None = None
         self._log_lock = Lock()
+        self._library: dict[str, str] | None = None  # dedup key (SHA-1) -> media key, from the local library cache
+        self._library_lock = Lock()
+        self._active_journal: UploadJournal | None = None
+
+    def load_library_index(self, sync: bool = True) -> int:
+        """
+        Load every SHA-1 in your Google Photos library from the local cache (`storage.db`), syncing it first.
+
+        Once loaded, a file whose SHA-1 is in the library is skipped without asking Google, so checking a folder
+        that is already backed up takes no network round trip per file. A file that is not found is still checked
+        online before it is uploaded, so a stale cache can cost time but never cause a duplicate upload.
+        The first sync downloads the whole library listing; later ones only fetch what changed.
+
+        Returns:
+            int: Number of library items with a known SHA-1. 0 if the cache could not be used (online checks only).
+        """
+        if sync:
+            try:
+                self.update_cache(show_progress=False)
+            except Exception as error:
+                self.logger.warning(f"Could not sync the library cache ({error}); checking every file online instead.")
+                return 0
+        try:
+            with Storage(self.db_path) as storage:
+                rows = storage.conn.execute(
+                    "SELECT dedup_key, media_key FROM remote_media WHERE dedup_key != '' AND dedup_key != media_key AND (trash_timestamp IS NULL OR trash_timestamp = 0)"
+                ).fetchall()
+        except Exception as error:
+            self.logger.warning(f"Could not read the library cache ({error}); checking every file online instead.")
+            return 0
+        with self._library_lock:
+            self._library = dict(rows)
+        self.logger.info(f"Library cache: {len(rows)} items with a known hash")
+        return len(rows)
+
+    def _library_media_key(self, hash_b64: str) -> str | None:
+        """Media key of a library item with this SHA-1, from the loaded library cache, else None."""
+        if self._library is None:
+            return None
+        with self._library_lock:
+            return self._library.get(utils.urlsafe_base64(hash_b64))
+
+    def _remember_upload(self, hash_b64: str, media_key: str) -> None:
+        if self._library is not None:
+            with self._library_lock:
+                self._library[utils.urlsafe_base64(hash_b64)] = media_key
+
+    def flush_state(self) -> None:
+        """Write the hash cache and the running upload's journal to disk now (e.g. before the process is stopped)."""
+        if self.hash_cache is not None:
+            self.hash_cache.save()
+        if self._active_journal is not None:
+            self._active_journal.save(force=True)
 
     @property
     def journal_path(self) -> Path:
@@ -368,7 +421,7 @@ class Client:
         if not force_upload:
             report("checking")
             progress.update(task_id=file_progress_id, description=f"Checking: {file_path.name}")
-            if remote_media_key := self.api.find_remote_media_by_hash(hash_bytes):
+            if remote_media_key := (self._library_media_key(hash_b64) or self.api.find_remote_media_by_hash(hash_bytes)):
                 report("skipped", file_size)
                 if delete_from_host:
                     delete_from_host_file("skipped", remote_media_key)
@@ -409,7 +462,7 @@ class Client:
             new_item = MediaItem(
                 media_key=media_key,
                 file_name=effective_filename,
-                dedup_key="",
+                dedup_key=utils.urlsafe_base64(hash_b64),
                 is_canonical=True,
                 type=item_type,
                 caption="",
@@ -423,6 +476,7 @@ class Client:
             )
             with Storage(self.db_path) as storage:
                 storage.update([new_item])
+            self._remember_upload(hash_b64, media_key)
         except Exception as db_err:
             self.logger.debug(f"Failed to record uploaded media in database cache: {db_err}")
 
@@ -558,6 +612,7 @@ class Client:
         limit_rate: str | int | None = None,
         network_wait: float = DEFAULT_NETWORK_WAIT,
         journal: bool = True,
+        library_cache: bool = False,
     ) -> dict[str, str]:
         """
         Upload one or more files or directories to Google Photos.
@@ -611,6 +666,8 @@ class Client:
                 retry the file instead of failing it. 0 disables waiting. Defaults to 30 minutes.
             journal: Record the run in an upload journal so `resume_upload()` can continue it if it is
                 interrupted or some files fail. Defaults to True.
+            library_cache: Sync the local copy of your library first and skip files whose SHA-1 is in it
+                without a network call each (see `load_library_index()`). Defaults to False.
 
         Returns:
             dict[str, str]: A dictionary mapping absolute file paths to their Google Photos media keys.
@@ -630,6 +687,8 @@ class Client:
         if skip_existing_filenames:
             self.logger.info("Synchronizing local media cache from Google Photos...")
             self.update_cache(show_progress=show_progress)
+        if library_cache:
+            self.load_library_index(sync=not skip_existing_filenames)
 
         path_hash_pairs = self._handle_target_input(
             target,
@@ -650,6 +709,7 @@ class Client:
             "delete_from_host": delete_from_host,
             "skip_existing_filenames": skip_existing_filenames,
             "network_wait": network_wait,
+            "library_cache": library_cache,
         }
         upload_journal = None
         if journal:
@@ -677,6 +737,7 @@ class Client:
         progress_callback: ProgressCallback | None = None,
         limit_rate: str | int | None = None,
         network_wait: float | None = None,
+        library_cache: bool | None = None,
     ) -> dict[str, str]:
         """
         Continue the last upload run that did not finish (stopped, crashed, lost its connection, or had failed files).
@@ -691,6 +752,7 @@ class Client:
             limit_rate: Cap on the total upload speed, e.g. "2M" or bytes per second.
             network_wait: Seconds to wait for a lost connection to return before failing a file. 0 disables waiting.
                 None uses the value of the original run.
+            library_cache: Skip files found in the local library cache (see `upload()`). None uses the original run's choice.
 
         Returns:
             dict[str, str]: Every file of the original run that reached Google Photos, mapped to its media key.
@@ -711,6 +773,8 @@ class Client:
                 continue
             path_hash_pairs[path] = {"hash": item.get("hash"), "filename": item.get("filename")}
 
+        if library_cache if library_cache is not None else upload_journal.options.get("library_cache", False):
+            self.load_library_index()
         counts = upload_journal.counts()
         self.logger.info(f"Resuming upload: {len(path_hash_pairs)} files left, {counts['done'] + counts['skipped']} already finished")
         return self._run_upload(
@@ -754,6 +818,7 @@ class Client:
         """Upload, add to albums, and keep the journal, hash cache and statistics up to date."""
         run_stats = UploadRunStats()
         self.last_run_stats = run_stats
+        self._active_journal = journal
         try:
             results = self._upload_concurrently(
                 path_hash_pairs,
@@ -776,6 +841,7 @@ class Client:
                 self.hash_cache.save()
             if journal:
                 journal.save(force=True)
+            self._active_journal = None
             UploadStatsStore(self.stats_path).add_run(run_stats)
             self.logger.info(summarize_run(run_stats))
 
@@ -851,6 +917,7 @@ class Client:
         filter_regex: bool = False,
         filter_ignore_case: bool = False,
         filter_path: bool = False,
+        library_cache: bool = False,
     ) -> dict[str, Any]:
         """
         Report which files an upload would send and which are already in Google Photos, without uploading anything.
@@ -865,6 +932,8 @@ class Client:
             }
         """
         path_hash_pairs = self._handle_target_input(target, recursive, filter_exp, filter_exclude, filter_regex, filter_ignore_case, filter_path)
+        if library_cache:
+            self.load_library_index()
         progress = Progress(
             TextColumn("[bold yellow]Checking files:"),
             SpinnerColumn(),
@@ -879,10 +948,10 @@ class Client:
             hash_value = value.get("hash") if isinstance(value, dict) else value
             task_id = hash_progress.add_task(description="")
             try:
-                hash_bytes, _ = self._resolve_hash(path, hash_value, hash_progress, task_id, lambda *_: None, None)
+                hash_bytes, hash_b64 = self._resolve_hash(path, hash_value, hash_progress, task_id, lambda *_: None, None)
             finally:
                 hash_progress.update(task_id, visible=False)
-            media_key = None if force_upload else self.api.find_remote_media_by_hash(hash_bytes)
+            media_key = None if force_upload else (self._library_media_key(hash_b64) or self.api.find_remote_media_by_hash(hash_bytes))
             return {"path": path.absolute().as_posix(), "size": path.stat().st_size, "uploaded": bool(media_key), "media_key": media_key}
 
         entries = []

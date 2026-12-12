@@ -3,6 +3,7 @@
 import base64
 import json
 import sys
+import time
 from pathlib import Path
 from threading import Lock
 
@@ -29,12 +30,17 @@ class HashCache:
     is treated as an empty cache; saving is best-effort.
     """
 
-    def __init__(self, path: str | Path | None = DEFAULT_HASH_CACHE_PATH) -> None:
+    def __init__(self, path: str | Path | None = DEFAULT_HASH_CACHE_PATH, autosave_interval: float = 60) -> None:
         """
         Args:
             path: Where the cache is stored. `None` keeps the cache in memory only.
+            autosave_interval: Save new hashes at most this many seconds after they were added, so a run that is
+                killed (not only one that ends normally) keeps them. 0 saves only on `save()`.
         """
         self.path = Path(path) if path else None
+        self.autosave_interval = autosave_interval
+        self._last_save = time.monotonic()
+        self._save_lock = Lock()
         self._lock = Lock()
         self._dirty = False
         self._entries: dict[str, dict] = {}
@@ -94,21 +100,25 @@ class HashCache:
         with self._lock:
             self._entries[_cache_key(file_path)] = entry
             self._dirty = True
+        if self.autosave_interval and time.monotonic() - self._last_save >= self.autosave_interval:
+            self.save()
 
     def save(self) -> None:
         """Write the cache to disk atomically if it changed. Errors are ignored."""
         if not self.path:
             return
-        with self._lock:
-            if not self._dirty:
-                return
-            data = json.dumps(self._entries, separators=(",", ":"))
-            self._dirty = False
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = self.path.with_suffix(self.path.suffix + ".tmp")
-            tmp_path.write_text(data, encoding="utf-8")
-            tmp_path.replace(self.path)
-        except OSError:
+        with self._save_lock:  # one writer at a time: they share the temporary file
+            self._last_save = time.monotonic()
             with self._lock:
-                self._dirty = True
+                if not self._dirty:
+                    return
+                data = json.dumps(self._entries, separators=(",", ":"))
+                self._dirty = False
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = self.path.with_suffix(self.path.suffix + ".tmp")
+                tmp_path.write_text(data, encoding="utf-8")
+                tmp_path.replace(self.path)
+            except OSError:
+                with self._lock:
+                    self._dirty = True

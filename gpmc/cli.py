@@ -1,5 +1,7 @@
 import argparse
 import json
+import os
+import signal
 import sys
 import threading
 from pprint import pp
@@ -49,6 +51,11 @@ def main():
         type=int,
         help=f"When the connection drops, wait up to this many seconds to return, then retry the file. 0 fails it at once. Defaults to {DEFAULT_NETWORK_WAIT}; --resume reuses the original run's.",
     )
+    parser.add_argument(
+        "--library-cache",
+        action="store_true",
+        help="Sync a local copy of your library's hashes first and skip files already in it without asking Google for each one. Much faster for folders that are mostly backed up.",
+    )
     parser.add_argument("--no-hash-cache", action="store_true", help="Hash every file again instead of reusing hashes of files that did not change.")
     parser.add_argument("--log-level", type=str, default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"], help="Set the logging level (default: INFO)")
 
@@ -90,6 +97,14 @@ def main():
         hash_cache=not args.no_hash_cache,
     )
 
+    def on_sigterm(signum, frame):
+        # Default SIGTERM ends the process at once, losing hashes and journal entries not yet on disk.
+        # Save them, then exit without waiting for the upload threads.
+        client.flush_state()
+        os._exit(128 + signum)
+
+    signal.signal(signal.SIGTERM, on_sigterm)
+
     if args.stats:
         totals = client.upload_stats()
         print(json.dumps(totals, indent=2) if args.json else UploadStatsStore.describe(totals))
@@ -107,6 +122,7 @@ def main():
             filter_regex=args.regex,
             filter_ignore_case=args.ignore_case,
             filter_path=args.match_path,
+            library_cache=args.library_cache,
         )
         if args.json:
             print(json.dumps(report, indent=2))
@@ -126,6 +142,7 @@ def main():
             progress_callback=emit_json_progress if args.json_progress else None,
             limit_rate=args.limit_rate,
             network_wait=args.network_wait,
+            library_cache=True if args.library_cache else None,
         )
         pp(output)
         return
@@ -150,6 +167,7 @@ def main():
         progress_callback=emit_json_progress if args.json_progress else None,
         limit_rate=args.limit_rate,
         network_wait=DEFAULT_NETWORK_WAIT if args.network_wait is None else args.network_wait,
+        library_cache=args.library_cache,
     )
     pp(output)
 

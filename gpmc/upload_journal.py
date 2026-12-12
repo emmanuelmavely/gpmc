@@ -8,6 +8,9 @@ from threading import Lock
 from typing import Any, Literal
 
 JOURNAL_VERSION = 1
+# Rewriting the whole journal (megabytes for a big folder) every second cost CPU and SD-card writes; a resume
+# re-checks the last few seconds' files by hash anyway.
+SAVE_INTERVAL = 5
 
 ItemStatus = Literal["pending", "done", "skipped", "failed"]
 
@@ -111,7 +114,7 @@ class UploadJournal:
 
     def mark(self, file_path: str | Path, status: ItemStatus, media_key: str | None = None, error: str | None = None, durable: bool = False) -> None:
         """
-        Record the outcome of one file and save, at most once a second.
+        Record the outcome of one file and save, at most every SAVE_INTERVAL seconds.
 
         With `durable`, save at once and raise `OSError` if the journal cannot be written.
         """
@@ -158,11 +161,11 @@ class UploadJournal:
         return counts["pending"] == 0 and counts["failed"] == 0 and not album_pending
 
     def save(self, force: bool = False, raise_errors: bool = False) -> None:
-        """Persist the journal atomically. Without `force`, saves at most once a second. Write errors are ignored unless `raise_errors`."""
+        """Persist the journal atomically. Without `force`, saves at most every SAVE_INTERVAL seconds. Write errors are ignored unless `raise_errors`."""
         now = time.monotonic()
         # Hold the lock through the write so snapshots are published in order
         with self._lock:
-            if not force and now - self._last_save < 1:
+            if not force and now - self._last_save < SAVE_INTERVAL:
                 return
             self._last_save = now
             data = json.dumps(self.data, separators=(",", ":"))

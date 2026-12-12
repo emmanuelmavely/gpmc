@@ -1,3 +1,4 @@
+import threading
 import time
 from collections.abc import Generator, Sequence
 from pathlib import Path
@@ -13,6 +14,13 @@ from .exceptions import UploadRejectedError
 
 DEFAULT_TIMEOUT = 60
 RETRIES = 10
+
+
+class _ReusableSession(requests.Session):
+    """A session that `with` blocks leave open, so its pooled connections are reused by the next call."""
+
+    def __exit__(self, *args) -> None:
+        pass
 
 
 class Api:
@@ -36,6 +44,7 @@ class Api:
         self.language = language
         self.auth_data = auth_data.strip()
         self.auth_response_cache: dict[str, str] = {"Expiry": "0", "Auth": ""}
+        self._local = threading.local()
 
     @property
     def bearer_token(self) -> str:
@@ -47,9 +56,20 @@ class Api:
         raise RuntimeError("Auth response does not contain bearer token")
 
     def _new_session(self) -> requests.Session:
-        """Create a new request session with retry mechanism"""
+        """This thread's keep-alive session (created on first use).
+
+        Reusing one session per thread keeps the TCP and TLS connection open between calls; a new session per
+        request paid a full handshake for every hash check, upload token, upload and commit.
+        """
+        s = getattr(self._local, "session", None)
+        if s is None:
+            s = self._local.session = self._make_session()
+        return s
+
+    def _make_session(self) -> requests.Session:
+        """Create a request session with retry mechanism"""
         # https://stackoverflow.com/questions/23267409/how-to-implement-retry-mechanism-into-python-requests-library
-        s = requests.Session()
+        s = _ReusableSession()
         retries = Retry(total=RETRIES, backoff_factor=1, status_forcelist=[502, 503, 504])
         adapter = HTTPAdapter(max_retries=retries)
         s.mount("http://", adapter)
