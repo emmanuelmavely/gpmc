@@ -11,6 +11,7 @@ from pathlib import Path
 from threading import Lock
 from typing import IO, Any, Literal, TypedDict
 
+import requests
 from rich.console import Group
 from rich.live import Live
 from rich.progress import (
@@ -886,24 +887,49 @@ class Client:
             for group, paths in groups.items():
                 name = Path(group).name if album_name == "AUTO" else album_name
                 task = progress.add_task(f"[bold yellow]Adding items to album[/bold yellow] [cyan]{album_id or name}[/cyan]:", total=len(paths))
-                for i in range(0, len(paths), ALBUM_BATCH_SIZE):
-                    batch = paths[i : i + ALBUM_BATCH_SIZE]
+
+                def add(batch: list[str], group: str = group, name: str | None = name) -> None:
                     keys = [pending[path] for path in batch]
                     if album_id:
                         self.api.add_media_to_album(album_media_key=album_id, media_keys=keys)
                         journal.mark_in_album(batch, group, album_id)
+                        return
+                    albums = journal.albums(group)
+                    if albums and albums[-1][1] + len(batch) <= ALBUM_ITEM_LIMIT:
+                        self.api.add_media_to_album(album_media_key=albums[-1][0], media_keys=keys)
+                        journal.mark_in_album(batch, group, albums[-1][0])
                     else:
-                        albums = journal.albums(group)
-                        if albums and albums[-1][1] + len(batch) <= ALBUM_ITEM_LIMIT:
-                            self.api.add_media_to_album(album_media_key=albums[-1][0], media_keys=keys)
-                            journal.mark_in_album(batch, group, albums[-1][0])
-                        else:
-                            # The first album keeps the plain name; albums past the item limit get a number
-                            current_name = f"{name} {len(albums) + 1}" if albums else name
-                            album_key = self.api.create_album(album_name=current_name, media_keys=keys)
-                            journal.mark_in_album(batch, group, album_key, new_album=True)
+                        # The first album keeps the plain name; albums past the item limit get a number
+                        current_name = f"{name} {len(albums) + 1}" if albums else name
+                        album_key = self.api.create_album(album_name=current_name, media_keys=keys)
+                        journal.mark_in_album(batch, group, album_key, new_album=True)
+
+                for i in range(0, len(paths), ALBUM_BATCH_SIZE):
+                    batch = paths[i : i + ALBUM_BATCH_SIZE]
+                    self._album_add_splitting(add, batch, journal)
                     progress.update(task, advance=len(batch))
         journal.update_album_done()
+
+    def _album_add_splitting(self, add: Callable[[list[str]], None], batch: list[str], journal: UploadJournal) -> None:
+        """
+        Add a batch to its album; if Google rejects it (4xx), split it to find the files it refuses and skip only those.
+
+        One refused item fails a whole batch: e.g. an already-backed-up file whose copy sits in the Locked Folder,
+        or one deleted since the library cache was filled. Network, rate-limit and server errors still raise.
+        """
+        try:
+            add(batch)
+        except requests.HTTPError as e:
+            status = e.response.status_code if e.response is not None else 0
+            if not 400 <= status < 500 or status in (401, 429):
+                raise
+            if len(batch) == 1:
+                journal.mark_album_refused(batch[0], f"HTTP {status}")
+                self.logger.warning(f"Google Photos refused to add {batch[0]} to the album (HTTP {status}); skipped")
+                return
+            mid = len(batch) // 2
+            self._album_add_splitting(add, batch[:mid], journal)
+            self._album_add_splitting(add, batch[mid:], journal)
 
     def dry_run(
         self,

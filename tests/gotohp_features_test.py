@@ -177,6 +177,24 @@ class TestUploadFeatures(unittest.TestCase):
         self.assertEqual(len(self.client.api.add_media_to_album.call_args.kwargs["media_keys"]), 1)
         self.assertFalse(self.client.journal_path.exists())
 
+    def test_album_skips_only_items_google_refuses(self):
+        items = {path: {"hash": None} for path in self.files}
+        journal = UploadJournal.create(self.client.journal_path, items, {"album_id": "album_1"})
+        for i, path in enumerate(self.files):
+            journal.mark(path, "done", media_key=f"key_{i}")
+        journal.save(force=True)
+        refused = requests.HTTPError("400 Client Error", response=MagicMock(status_code=400))
+
+        def add(album_media_key, media_keys):
+            if "key_1" in media_keys:
+                raise refused
+
+        self.client.api.add_media_to_album.side_effect = add
+        self.client.resume_upload()
+        added = [k for c in self.client.api.add_media_to_album.call_args_list for k in c.kwargs["media_keys"] if "key_1" not in c.kwargs["media_keys"]]
+        self.assertEqual(sorted(added), ["key_0", "key_2"])
+        self.assertFalse(self.client.journal_path.exists())  # the refused file doesn't block completion
+
     def test_resume_runs_unfinished_album_step(self):
         items = {path: {"hash": None} for path in self.files}
         journal = UploadJournal.create(self.client.journal_path, items, {"album_id": "album_1"})

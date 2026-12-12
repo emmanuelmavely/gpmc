@@ -110,7 +110,11 @@ class UploadJournal:
     def album_pending(self) -> dict[str, str]:
         """Path to media key for files that reached Google Photos but are not in their album yet."""
         with self._lock:
-            return {path: item["media_key"] for path, item in self.items.items() if item.get("media_key") and not item.get("in_album")}
+            return {
+                path: item["media_key"]
+                for path, item in self.items.items()
+                if item.get("media_key") and not item.get("in_album") and not item.get("album_refused")
+            }
 
     def mark(self, file_path: str | Path, status: ItemStatus, media_key: str | None = None, error: str | None = None, durable: bool = False) -> None:
         """
@@ -145,10 +149,19 @@ class UploadJournal:
                 self.items[path]["in_album"] = True
         self.save(force=True)
 
+    def mark_album_refused(self, path: str, reason: str) -> None:
+        """Record that Google refused to add `path` to its album, so the album step stops retrying it."""
+        with self._lock:
+            self.items[path]["album_refused"] = reason
+        self.save(force=True)
+
     def update_album_done(self) -> bool:
         """Mark the album step done once no file needs an attempt and every uploaded file is in its album."""
         with self._lock:
-            done = all(item["status"] not in ("pending", "failed") and (not item.get("media_key") or item.get("in_album")) for item in self.items.values())
+            done = all(
+                item["status"] not in ("pending", "failed") and (not item.get("media_key") or item.get("in_album") or item.get("album_refused"))
+                for item in self.items.values()
+            )
             self.data["album_done"] = done
         self.save(force=True)
         return done
