@@ -33,6 +33,22 @@ def make_client(test_dir: Path) -> Client:
     return client
 
 
+class TestProgressReader(unittest.TestCase):
+    def test_rewind_restarts_the_count(self):
+        import io
+
+        from gpmc.client import _ProgressReader
+
+        seen = []
+        reader = _ProgressReader(io.BytesIO(b"x" * 100), 100, lambda done, total: seen.append(done))
+        reader.read(60)
+        reader.seek(0)  # what urllib3 does before resending the body
+        while reader.read(30):
+            pass
+        self.assertEqual(seen[-1], 100)
+        self.assertTrue(all(d <= 100 for d in seen))
+
+
 class TestHashCache(unittest.TestCase):
     def setUp(self):
         self.test_dir = Path(tempfile.mkdtemp())

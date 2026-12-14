@@ -105,6 +105,12 @@ class _ProgressReader:
             self._callback(self._completed, self._total)
         return data
 
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        # urllib3 rewinds the body to resend it after a dropped connection or a 502/503/504:
+        # count from the new position, or progress passes 100%
+        self._completed = self._file.seek(offset, whence)
+        return self._completed
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._file, name)
 
