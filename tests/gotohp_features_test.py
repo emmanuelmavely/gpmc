@@ -177,6 +177,12 @@ class TestUploadFeatures(unittest.TestCase):
         self.assertEqual(len(self.client.api.add_media_to_album.call_args.kwargs["media_keys"]), 1)
         self.assertFalse(self.client.journal_path.exists())
 
+    def test_psd_files_are_never_uploaded(self):
+        (self.media_dir / "edit.PSD").write_bytes(b"psd")
+        files = self.client._search_for_media_files(self.media_dir, recursive=True)
+        self.assertNotIn("edit.PSD", [f.name for f in files])
+        self.assertEqual(len(files), len(self.files))
+
     def test_rejected_file_is_not_retried_by_resume(self):
         from gpmc.exceptions import UploadRejectedError
 

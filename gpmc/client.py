@@ -43,6 +43,8 @@ from .upload_journal import ItemStatus, UploadJournal
 # Make Ctrl+C work for cancelling threads
 signal.signal(signal.SIGINT, signal.SIG_DFL)
 
+# image/* types Google Photos refuses: sending them only wastes the upload and fails the run
+UNSUPPORTED_EXTENSIONS = {".psd", ".psb"}
 ALBUM_ITEM_LIMIT = 20000  # Maximum number of items per album
 ALBUM_BATCH_SIZE = 500  # Number of items to add per API call
 DEFAULT_NETWORK_WAIT = 30 * 60  # Seconds to wait for a lost connection before failing a file
@@ -911,6 +913,13 @@ class Client:
                     progress.update(task, advance=len(batch))
         journal.update_album_done()
 
+    def _is_media(self, path: Path) -> bool:
+        """An image or video Google Photos accepts, judged by extension."""
+        if path.suffix.lower() in UNSUPPORTED_EXTENSIONS:
+            return False
+        guess = mimetypes.guess_type(path)[0]
+        return guess is not None and any(guess.startswith(m) for m in self.valid_mimetypes)
+
     def _album_add_splitting(self, add: Callable[[list[str]], None], batch: list[str], journal: UploadJournal) -> None:
         """
         Add a batch to its album; if Google rejects it (4xx), split it to find the files it refuses and skip only those.
@@ -1080,7 +1089,7 @@ class Client:
         path = Path(path)
 
         if path.is_file():
-            if any(mimetype_guess is not None and mimetype_guess.startswith(mimetype) for mimetype in self.valid_mimetypes if (mimetype_guess := mimetypes.guess_type(path)[0])):
+            if self._is_media(path):
                 return [path]
             raise ValueError("File's mime type does not match image or video mime type.")
 
@@ -1099,11 +1108,7 @@ class Client:
         if len(files) == 0:
             raise ValueError("No files in the directory.")
 
-        media_files = [
-            file
-            for file in files
-            if any(mimetype_guess is not None and mimetype_guess.startswith(mimetype) for mimetype in self.valid_mimetypes if (mimetype_guess := mimetypes.guess_type(file)[0]) is not None)
-        ]
+        media_files = [file for file in files if self._is_media(file)]
 
         if len(media_files) == 0:
             raise ValueError("No files in the directory matched image or video mime types")
