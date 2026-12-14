@@ -12,7 +12,7 @@ JOURNAL_VERSION = 1
 # re-checks the last few seconds' files by hash anyway.
 SAVE_INTERVAL = 5
 
-ItemStatus = Literal["pending", "done", "skipped", "failed"]
+ItemStatus = Literal["pending", "done", "skipped", "failed", "rejected"]
 
 
 class UploadJournal:

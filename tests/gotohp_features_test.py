@@ -177,6 +177,29 @@ class TestUploadFeatures(unittest.TestCase):
         self.assertEqual(len(self.client.api.add_media_to_album.call_args.kwargs["media_keys"]), 1)
         self.assertFalse(self.client.journal_path.exists())
 
+    def test_rejected_file_is_not_retried_by_resume(self):
+        from gpmc.exceptions import UploadRejectedError
+
+        def commit(*args, **kwargs):
+            if commit.calls == 0:
+                commit.calls += 1
+                raise UploadRejectedError("File upload rejected by api")
+            commit.calls += 1
+            return f"key_{commit.calls}"
+
+        commit.calls = 0
+        self.client.api.commit_upload.side_effect = commit
+        self.client.upload(self.media_dir, album_name="Trip")
+        journal = UploadJournal.load(self.client.journal_path) if self.client.journal_path.exists() else None
+        if journal:  # the rejected file doesn't keep the run open
+            self.assertEqual(journal.counts()["failed"], 0)
+            self.assertEqual(journal.counts().get("rejected"), 1)
+        calls = commit.calls
+        if self.client.pending_upload():
+            self.client.resume_upload()
+        self.assertEqual(commit.calls, calls)  # not uploaded again
+        self.assertFalse(self.client.journal_path.exists())
+
     def test_album_skips_only_items_google_refuses(self):
         items = {path: {"hash": None} for path in self.files}
         journal = UploadJournal.create(self.client.journal_path, items, {"album_id": "album_1"})

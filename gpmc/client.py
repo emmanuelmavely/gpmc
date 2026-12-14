@@ -31,7 +31,7 @@ from . import utils
 from .api import DEFAULT_TIMEOUT, Api
 from .db import Storage
 from .db_update_parser import parse_db_update
-from .exceptions import SyncCycleError
+from .exceptions import SyncCycleError, UploadRejectedError
 from .hash_cache import DEFAULT_HASH_CACHE_PATH, HashCache
 from .hash_handler import calculate_sha1_hash, convert_sha1_hash
 from .models import MediaItem
@@ -366,7 +366,8 @@ class Client:
             if run_stats:
                 run_stats.record("failed")
             if journal:
-                journal.mark(file_path, "failed", error=str(e))
+                # Google took the bytes but made no media item (e.g. a .PSD): retrying can't help, so --resume skips it
+                journal.mark(file_path, "rejected" if isinstance(e, UploadRejectedError) else "failed", error=str(e))
             raise
         finally:
             progress.update(file_progress_id, visible=False)
